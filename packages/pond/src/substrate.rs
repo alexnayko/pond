@@ -538,6 +538,10 @@ impl ResolvedStorage {
         self.storage.lance_url()
     }
 
+    pub fn is_local(&self) -> bool {
+        self.storage.is_local()
+    }
+
     pub fn display(&self) -> String {
         self.storage.display()
     }
@@ -833,9 +837,9 @@ fn classify_check_error(
     }
 }
 
-/// Per-task fragment-count backstop: tasks this wide always run, bounding
-/// manifest growth even when the amplification veto would skip them. As
-/// policy cap, 0 disables the veto (tests).
+/// Per-task fragment-count backstop: productive tasks this wide bypass the
+/// amplification veto, bounding manifest growth. Zero disables amplification
+/// filtering, but the no-net-reduction guard remains active.
 pub const DEFAULT_COMPACTION_FRAGMENT_CAP: usize = 64;
 
 /// Fragments are sized by bytes, not Lance's 1M-row default: kilobyte-average
@@ -843,7 +847,6 @@ pub const DEFAULT_COMPACTION_FRAGMENT_CAP: usize = 64;
 /// re-rewrites wholesale to absorb tiny appends (~190 GiB/day of churn).
 pub const TARGET_FRAGMENT_BYTES: u64 = 256 * 1024 * 1024;
 
-const MIN_TARGET_ROWS_PER_FRAGMENT: u64 = 50_000;
 /// Ceiling = Lance's own default.
 const MAX_TARGET_ROWS_PER_FRAGMENT: u64 = 1024 * 1024;
 
@@ -863,12 +866,10 @@ pub fn default_cleanup_older_than() -> chrono::Duration {
     chrono::Duration::hours(1)
 }
 
-/// `pond sync` runs every few minutes; reclaiming old manifest versions on
-/// every run pays the full version-log walk over S3 (~9 s measured on the real
-/// corpus) to free roughly one version. Amortize by cleaning only when a
-/// table's manifest version is a multiple of this many commits. Explicit
-/// `pond optimize` and the one-shot `pond copy` keep interval 1 (clean every
-/// run) so maintenance and durability moves are never skipped.
+/// Remote sync cleanup checkpoint interval in per-table version advances.
+/// Persisting the last cleaned version avoids both the S3 walk on every sync
+/// and the skipped-multiple bug of an exact modulo gate. Local sync cleans
+/// before every import. Explicit optimize and copy clean every run.
 pub const DEFAULT_SYNC_CLEANUP_INTERVAL: u64 = 16;
 
 /// `pond sync` defers a scalar (BTree/bitmap) index fold until its unindexed
@@ -898,14 +899,14 @@ pub const DEFAULT_SYNC_INDEX_FOLD_ROWS: usize = 5_000;
 /// `Config` itself.
 #[derive(Debug, Clone, Copy)]
 pub struct MaintenancePolicy {
-    /// See [`DEFAULT_COMPACTION_FRAGMENT_CAP`]; `0` disables the veto.
+    /// See [`DEFAULT_COMPACTION_FRAGMENT_CAP`]; `0` disables amplification
+    /// filtering but not the convergence guard.
     pub compaction_fragment_cap: usize,
     /// Manifest-retention window handed to `cleanup_old_versions`.
     pub cleanup_older_than: chrono::Duration,
     /// Run `cleanup_old_versions` for a table only when its manifest version is
-    /// a multiple of this (`1` = every optimize). The frequent `pond sync` path
-    /// raises it so most syncs skip the version-log walk; see
-    /// [`DEFAULT_SYNC_CLEANUP_INTERVAL`].
+    /// a multiple of this (`0` = disabled, `1` = every optimize). Sync owns its
+    /// cleanup cadence outside compaction so it can reclaim before writing.
     pub cleanup_interval: u64,
     /// Defer a scalar (BTree/bitmap) index fold until its unindexed tail reaches
     /// this many rows; `0` folds every run. The frequent `pond sync` path raises
@@ -921,7 +922,7 @@ pub struct MaintenancePolicy {
 }
 
 impl MaintenancePolicy {
-    /// Veto off: run every task Lance plans (the optimize tests assume this).
+    /// Amplification veto off; non-convergent tasks still stay blocked.
     pub fn always_compact() -> Self {
         Self {
             compaction_fragment_cap: 0,
@@ -932,11 +933,10 @@ impl MaintenancePolicy {
         }
     }
 
-    /// Amortize version cleanup over `interval` commits - the frequent
-    /// `pond sync` path uses this so most syncs skip the version-log walk.
+    /// Set the version-cleanup cadence. Zero disables cleanup in this pass.
     #[must_use]
     pub fn with_cleanup_interval(mut self, interval: u64) -> Self {
-        self.cleanup_interval = interval.max(1);
+        self.cleanup_interval = interval;
         self
     }
 
@@ -1012,7 +1012,9 @@ fn fragment_stat(fragment: &lance::table::format::Fragment) -> FragmentStat {
 /// change (measured ~100-120s/sync on the remote store, 30->30 fragments).
 /// Halving leaves 2x headroom so a byte-capped fragment lands comfortably above
 /// the target and FREEZES, making compaction productive (merge small -> freeze
-/// -> stop) instead of perpetual churn.
+/// -> stop) instead of perpetual churn. There is deliberately no row-count
+/// floor: for large rows, even 50k rows can exceed the byte cap and make the
+/// target impossible to reach.
 fn derived_target_rows(stats: &[FragmentStat]) -> usize {
     let (mut bytes, mut rows) = (0u64, 0u64);
     for stat in stats {
@@ -1027,31 +1029,56 @@ fn derived_target_rows(stats: &[FragmentStat]) -> usize {
         return MAX_TARGET_ROWS_PER_FRAGMENT as usize;
     }
     let avg_row_bytes = (bytes / rows).max(1);
-    (TARGET_FRAGMENT_BYTES / 2 / avg_row_bytes)
-        .clamp(MIN_TARGET_ROWS_PER_FRAGMENT, MAX_TARGET_ROWS_PER_FRAGMENT) as usize
+    (TARGET_FRAGMENT_BYTES / 2 / avg_row_bytes).clamp(1, MAX_TARGET_ROWS_PER_FRAGMENT) as usize
 }
 
-/// Amplification veto: skip tasks that mostly rewrite one big fragment to
-/// absorb fresh appends. Deletion-materialization tasks always pass (vetoing
-/// them would leave tombstones unreclaimed forever); compared in bytes when
-/// every file size is known, rows otherwise.
-fn keep_task(stats: &[FragmentStat], cap: usize, deletion_threshold: f32) -> bool {
+/// Reject compaction work whose aggregate rows or current bytes cannot fit in
+/// fewer output fragments under both writer limits, then apply the
+/// amplification veto. Deletion materialization always passes because its
+/// purpose is byte reclamation, not fragment reduction.
+fn keep_task(
+    stats: &[FragmentStat],
+    cap: usize,
+    deletion_threshold: f32,
+    target_rows_per_fragment: usize,
+    max_bytes_per_file: u64,
+) -> bool {
     if stats.iter().any(|stat| {
         stat.rows > 0 && (stat.deleted_rows as f32 / stat.rows as f32) > deletion_threshold
     }) {
         return true;
     }
-    if stats.len() >= cap {
+    if stats.len() < 2 || target_rows_per_fragment == 0 || max_bytes_per_file == 0 {
+        return false;
+    }
+    let Some(total_bytes) = stats
+        .iter()
+        .try_fold(0u128, |total, stat| Some(total + u128::from(stat.bytes?)))
+    else {
+        // Without file sizes Pond cannot establish even the aggregate
+        // byte-cap bound, so fail closed instead of risking churn.
+        return false;
+    };
+    let total_rows: u128 = stats.iter().map(|stat| u128::from(stat.rows)).sum();
+    if total_bytes == 0 || total_rows == 0 {
+        return false;
+    }
+    let outputs_by_rows = total_rows.div_ceil(target_rows_per_fragment as u128);
+    let outputs_by_bytes = total_bytes.div_ceil(u128::from(max_bytes_per_file));
+    if outputs_by_rows.max(outputs_by_bytes) >= stats.len() as u128 {
+        return false;
+    }
+    if cap == 0 || stats.len() >= cap {
         return true;
     }
-    let weights: Vec<u64> = if stats.iter().all(|stat| stat.bytes.is_some()) {
-        stats.iter().filter_map(|stat| stat.bytes).collect()
-    } else {
-        stats.iter().map(|stat| stat.rows).collect()
-    };
-    let total: u64 = weights.iter().sum();
-    let largest = weights.iter().copied().max().unwrap_or(0);
-    (total - largest) * COMPACTION_ABSORB_FACTOR >= largest
+    let largest = stats
+        .iter()
+        .filter_map(|stat| stat.bytes)
+        .map(u128::from)
+        .max()
+        .unwrap_or(0);
+    let total = total_bytes;
+    (total - largest) * u128::from(COMPACTION_ABSORB_FACTOR) >= largest
 }
 
 /// Declarative description of one index pond keeps on a table. Created when
@@ -2387,6 +2414,13 @@ impl Handle {
         progress: Option<&OptimizeProgressFn>,
         policy: &MaintenancePolicy,
     ) -> PhaseOutcome {
+        if policy.cleanup_interval != 0
+            && let Err(error) = self
+                .cleanup_table_versions_if_due(table, progress, policy)
+                .await
+        {
+            return PhaseOutcome::Failed(error);
+        }
         let result = self
             .retry_lance(table.label(), || async {
                 let mut guard = self.cached(table).await?.lock().await;
@@ -2438,21 +2472,70 @@ impl Handle {
         result
     }
 
-    /// Lance `cleanup_old_versions` for one table: reclaim files no manifest
-    /// within the retention window references. No compaction and no new commit -
-    /// it only deletes superseded files, so no OCC retry is needed.
+    /// Lance `cleanup_old_versions` for one table: reclaim files no retained
+    /// manifest references. Returns the bytes Lance reports deleting.
     pub async fn cleanup_table_versions(
         &self,
         table: Table,
         older_than: chrono::Duration,
-    ) -> Result<()> {
+    ) -> Result<u64> {
+        Ok(self
+            .cleanup_table_versions_if_due(
+                table,
+                None,
+                &MaintenancePolicy {
+                    cleanup_older_than: older_than,
+                    ..MaintenancePolicy::always_compact()
+                },
+            )
+            .await?
+            .unwrap_or(0))
+    }
+
+    async fn cleanup_table_versions_if_due(
+        &self,
+        table: Table,
+        progress: Option<&OptimizeProgressFn>,
+        policy: &MaintenancePolicy,
+    ) -> Result<Option<u64>> {
         let mut guard = self.cached(table).await?.lock().await;
         let dataset = guard.latest().await?;
-        dataset
-            .cleanup_old_versions(older_than, Some(false), Some(false))
+        if !cleanup_due(dataset.version_id(), policy.cleanup_interval) {
+            return Ok(None);
+        }
+        emit(
+            progress,
+            OptimizeEvent::PhaseStart {
+                table,
+                phase: OptimizePhase::Cleanup,
+                detail: None,
+            },
+        );
+        let started = Instant::now();
+        // The read snapshot protects manifests committed while cleanup runs.
+        // `delete_unverified=false` also keeps unreferenced files under 7 days.
+        let stats = dataset
+            .cleanup_old_versions(policy.cleanup_older_than, Some(false), Some(false))
             .await
             .with_context(|| format!("cleanup_old_versions failed for {}", table.label()))?;
-        Ok(())
+        emit(
+            progress,
+            OptimizeEvent::PhaseDone {
+                table,
+                phase: OptimizePhase::Cleanup,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            },
+        );
+        tracing::info!(
+            target: "pond::perf",
+            table = table.as_str(),
+            bytes_removed = stats.bytes_removed,
+            old_versions = stats.old_versions,
+            data_files_removed = stats.data_files_removed,
+            index_files_removed = stats.index_files_removed,
+            "old-version cleanup",
+        );
+        Ok(Some(stats.bytes_removed))
     }
 
     pub async fn index_status(
@@ -2931,9 +3014,9 @@ impl Handle {
         base.mul_f64(factor).min(self.retry.max_backoff)
     }
 }
-/// Compaction phase: plan + amplification veto + execute + `cleanup_old_versions`,
-/// one retry block, separate from the indices phase so a lost Rewrite race
-/// does not abort index work.
+/// Compaction phase: plan, convergence/amplification veto, then execute inside
+/// its own retry block. Cleanup runs once before this function, outside the OCC
+/// retry, so a conflict cannot repeat an expensive version walk.
 ///
 /// Vetoes Lance-planned tasks instead of pre-gating on pond fragment math:
 /// Lance bins split at index-coverage boundaries, so pond predictions diverge
@@ -2975,25 +3058,25 @@ async fn optimize_table_compact(
     };
 
     let mut plan = plan_compaction(dataset, &compaction).await?;
-    if policy.compaction_fragment_cap > 0 {
-        plan.tasks.retain(|task| {
-            let task_stats: Vec<FragmentStat> = task.fragments.iter().map(fragment_stat).collect();
-            let keep = keep_task(
-                &task_stats,
-                policy.compaction_fragment_cap,
-                compaction.materialize_deletions_threshold,
+    plan.tasks.retain(|task| {
+        let task_stats: Vec<FragmentStat> = task.fragments.iter().map(fragment_stat).collect();
+        let keep = keep_task(
+            &task_stats,
+            policy.compaction_fragment_cap,
+            compaction.materialize_deletions_threshold,
+            compaction.target_rows_per_fragment,
+            TARGET_FRAGMENT_BYTES,
+        );
+        if !keep {
+            tracing::debug!(
+                target: "pond::perf",
+                table = table.as_str(),
+                fragments = task_stats.len(),
+                "compaction task vetoed: no estimated fragment reduction or excessive amplification",
             );
-            if !keep {
-                tracing::debug!(
-                    target: "pond::perf",
-                    table = table.as_str(),
-                    fragments = task_stats.len(),
-                    "compaction task vetoed: merge dominated by one large fragment",
-                );
-            }
-            keep
-        });
-    }
+        }
+        keep
+    });
     if plan.tasks.is_empty() {
         tracing::debug!(
             target: "pond::perf",
@@ -3031,58 +3114,18 @@ async fn optimize_table_compact(
         );
     }
 
-    // Safe GC only. delete_unverified=false keeps Lance's 7-day in-progress
-    // guard, so this never races a concurrent writer (spec.md#concurrency); GC
-    // runs outside OCC, so the guard is what makes it safe on any backend.
-    //
-    // Gated: the walk over the version log is round-trip-bound on object stores
-    // (~9s measured on the real corpus) and reclaims ~one version per run, so
-    // the frequent `pond sync` path amortizes it over `cleanup_interval`
-    // commits rather than paying it every sync (`pond optimize`/`pond copy`
-    // keep interval 1). Skipping only delays reclaiming old versions - the next
-    // due cleanup sweeps the accumulated backlog - so it is always safe.
-    if cleanup_due(dataset.version_id(), policy.cleanup_interval) {
-        emit(
-            progress,
-            OptimizeEvent::PhaseStart {
-                table,
-                phase: OptimizePhase::Cleanup,
-                detail: None,
-            },
-        );
-        let started = Instant::now();
-        // Lance v7 `cleanup_old_versions` removes orphan files inside
-        // `_indices/<uuid>/` but does NOT remove the parent dir, so failed/no-op
-        // index merges accumulate empty UUID dirs forever (one inode each).
-        // Harmless beyond inode pressure; tracked upstream. No pond-side FS sweep
-        // here (spec.md#concurrency: Lance-native maintenance only); the sole
-        // sanctioned direct-FS touches are the durability fsyncs inside Lance's
-        // wrapper seam (spec.md#local-store-durability) and heal's quarantine
-        // renames on an already-failed open (spec.md#local-store-self-heal).
-        dataset
-            .cleanup_old_versions(policy.cleanup_older_than, Some(false), Some(false))
-            .await
-            .context("cleanup_old_versions failed during index optimize")?;
-        emit(
-            progress,
-            OptimizeEvent::PhaseDone {
-                table,
-                phase: OptimizePhase::Cleanup,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-            },
-        );
-    }
-
     Ok(())
 }
 
-/// Gate for the version-cleanup walk: at interval `<= 1` it runs every optimize;
-/// otherwise only when the manifest `version` is a multiple of it. A run whose
-/// version steps past a multiple defers to the next one, so the gap between
-/// cleanups is bounded and - since version 0 is a multiple of every interval -
-/// cleanup always eventually fires; it is never skipped indefinitely.
+/// Gate for cleanup inside an optimize pass. Zero disables it, one runs every
+/// time, and larger values retain the legacy exact-version cadence for callers
+/// that explicitly choose it. Sync uses a persisted checkpoint instead.
 fn cleanup_due(version: u64, interval: u64) -> bool {
-    interval <= 1 || version.is_multiple_of(interval)
+    match interval {
+        0 => false,
+        1 => true,
+        _ => version.is_multiple_of(interval),
+    }
 }
 
 /// Indices phase: create absent indexes, then fold trailing fragments into
@@ -5174,36 +5217,120 @@ mod tests {
     fn compaction_veto_blocks_absorb_keeps_peers() {
         // One 665 MiB tail fragment + tiny appends -> vetoed.
         let absorb = [stat(665_000_000), stat(1_000_000), stat(2_000_000)];
-        assert!(!keep_task(&absorb, 64, 0.1));
+        assert!(!keep_task(
+            &absorb,
+            64,
+            0.1,
+            MAX_TARGET_ROWS_PER_FRAGMENT as usize,
+            TARGET_FRAGMENT_BYTES,
+        ));
         // Peer-sized merge halves fragment count -> kept.
-        let peers = [stat(300_000_000), stat(300_000_000)];
-        assert!(keep_task(&peers, 64, 0.1));
+        let peers = [stat(100_000_000), stat(100_000_000)];
+        assert!(keep_task(
+            &peers,
+            64,
+            0.1,
+            MAX_TARGET_ROWS_PER_FRAGMENT as usize,
+            TARGET_FRAGMENT_BYTES,
+        ));
         // Remainder reaches largest / COMPACTION_ABSORB_FACTOR -> kept.
         let tiered = [stat(400_000), stat(60_000), stat(40_000)];
-        assert!(keep_task(&tiered, 64, 0.1));
+        assert!(keep_task(
+            &tiered,
+            64,
+            0.1,
+            MAX_TARGET_ROWS_PER_FRAGMENT as usize,
+            TARGET_FRAGMENT_BYTES,
+        ));
     }
 
     #[test]
     fn compaction_veto_passes_deletions_and_cap() {
         let mut deleting = stat(665_000_000);
         deleting.deleted_rows = deleting.rows / 5;
-        assert!(keep_task(&[deleting, stat(1_000)], 64, 0.1));
+        assert!(keep_task(
+            &[deleting, stat(1_000)],
+            64,
+            0.1,
+            MAX_TARGET_ROWS_PER_FRAGMENT as usize,
+            TARGET_FRAGMENT_BYTES,
+        ));
 
         let wide: Vec<FragmentStat> = std::iter::once(stat(665_000_000))
             .chain(std::iter::repeat_with(|| stat(1_000)).take(63))
             .collect();
-        assert!(keep_task(&wide, 64, 0.1));
+        assert!(keep_task(
+            &wide,
+            64,
+            0.1,
+            MAX_TARGET_ROWS_PER_FRAGMENT as usize,
+            TARGET_FRAGMENT_BYTES,
+        ));
     }
 
     #[test]
-    fn compaction_veto_falls_back_to_rows_on_unknown_sizes() {
+    fn compaction_veto_fails_closed_on_unknown_sizes() {
         let mut unknown = stat(665_000_000);
         unknown.bytes = None;
-        // Rows comparison: 665k vs 3k -> still vetoed.
         assert!(!keep_task(
             &[unknown, stat(1_000_000), stat(2_000_000)],
             64,
-            0.1
+            0.1,
+            MAX_TARGET_ROWS_PER_FRAGMENT as usize,
+            TARGET_FRAGMENT_BYTES,
+        ));
+    }
+
+    #[test]
+    fn compaction_veto_requires_net_fragment_reduction_under_row_size_skew() {
+        // A table-wide row target can be too high for one index-coverage group.
+        // Four byte-capped outputs would be rewritten into four equivalent
+        // outputs forever unless Pond checks the task's actual bytes.
+        let skewed_outputs = [
+            FragmentStat {
+                bytes: Some(256_000_000),
+                rows: 2_600,
+                deleted_rows: 0,
+            },
+            FragmentStat {
+                bytes: Some(256_000_000),
+                rows: 2_600,
+                deleted_rows: 0,
+            },
+            FragmentStat {
+                bytes: Some(256_000_000),
+                rows: 2_600,
+                deleted_rows: 0,
+            },
+            FragmentStat {
+                bytes: Some(256_000_000),
+                rows: 2_600,
+                deleted_rows: 0,
+            },
+        ];
+        assert!(!keep_task(
+            &skewed_outputs,
+            64,
+            0.1,
+            66_000,
+            TARGET_FRAGMENT_BYTES,
+        ));
+
+        // Five smaller peers can become four outputs, so one productive pass
+        // remains allowed.
+        let productive: Vec<FragmentStat> = (0..5)
+            .map(|_| FragmentStat {
+                bytes: Some(200_000_000),
+                rows: 2_000,
+                deleted_rows: 0,
+            })
+            .collect();
+        assert!(keep_task(
+            &productive,
+            64,
+            0.1,
+            66_000,
+            TARGET_FRAGMENT_BYTES,
         ));
     }
 
@@ -5298,10 +5425,12 @@ mod tests {
 
     #[test]
     fn cleanup_due_gates_on_version_interval() {
-        // interval <= 1 always cleans (pond optimize / pond copy / tests).
+        // Zero disables cleanup when an outer orchestration stage owns it.
+        assert!(!cleanup_due(0, 0));
+        assert!(!cleanup_due(5, 0));
+        // Interval 1 always cleans (pond optimize / pond copy / tests).
         assert!(cleanup_due(0, 1));
         assert!(cleanup_due(7, 1));
-        assert!(cleanup_due(5, 0));
         // interval N: only on multiples (the amortized pond sync path).
         assert!(cleanup_due(0, 16));
         assert!(cleanup_due(16, 16));
@@ -5312,7 +5441,7 @@ mod tests {
     }
 
     #[test]
-    fn derived_target_rows_tracks_row_size_and_clamps() {
+    fn derived_target_rows_tracks_row_size_and_byte_cap() {
         // ~1.3 KiB rows -> ~100k-row target (half the byte budget, for freeze
         // headroom over the 256 MiB output cap).
         let parts_like = [FragmentStat {
@@ -5332,7 +5461,7 @@ mod tests {
             derived_target_rows(&unknown),
             MAX_TARGET_ROWS_PER_FRAGMENT as usize
         );
-        // Tiny rows clamp at the ceiling, huge rows at the floor.
+        // Tiny rows clamp at the ceiling.
         let tiny = [FragmentStat {
             bytes: Some(1_000_000),
             rows: 100_000,
@@ -5342,15 +5471,30 @@ mod tests {
             derived_target_rows(&tiny),
             MAX_TARGET_ROWS_PER_FRAGMENT as usize
         );
-        let huge = [FragmentStat {
-            bytes: Some(1_000_000_000),
-            rows: 100,
+
+        // Incident corpus: ~9.8 KiB parts rows need a 13,727-row target. The
+        // former 50k floor exceeded the 256 MiB output cap, so compacted
+        // fragments remained candidates and were rewritten on every sync.
+        let incident_parts = [FragmentStat {
+            bytes: Some(1_027_449_798),
+            rows: 105_087,
             deleted_rows: 0,
         }];
-        assert_eq!(
-            derived_target_rows(&huge),
-            MIN_TARGET_ROWS_PER_FRAGMENT as usize
+        let target = derived_target_rows(&incident_parts);
+        assert_eq!(target, 13_727);
+        let avg_row_bytes = incident_parts[0].bytes.unwrap() / incident_parts[0].rows;
+        assert!(
+            (target as u64 * 2 * avg_row_bytes) <= TARGET_FRAGMENT_BYTES,
+            "target must remain reachable beneath the output byte cap",
         );
+
+        // A row larger than the half-cap still needs a usable target.
+        let huge = [FragmentStat {
+            bytes: Some(1_000_000_000),
+            rows: 1,
+            deleted_rows: 0,
+        }];
+        assert_eq!(derived_target_rows(&huge), 1);
     }
 
     #[test]

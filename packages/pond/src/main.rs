@@ -20,12 +20,13 @@ use pond::{
     handlers::{self, IngestSummary, SessionOutcome, SyncEvent, SyncStatus},
     sessions::{
         EmbeddingProgress, LanceArchiveCounts, LanceArchiveExport, LanceArchiveImport,
-        MESSAGES_FTS_INDEX, MESSAGES_VECTOR_INDEX, OptimizeOutcome, RowTotals, Store,
+        LanceArchiveVersions, MESSAGES_FTS_INDEX, MESSAGES_VECTOR_INDEX, OptimizeOutcome,
+        RowTotals, Store,
     },
     substrate::{
         self, CheckFailure, CredsBinding, IndexStatus, MaintenancePolicy, OptimizeEvent,
-        OptimizeProgressFn, PhaseOutcome, ResolvedStorage, StorageUrl, TableSizes,
-        VECTOR_INDEX_ACTIVATION_ROWS, default_cleanup_older_than,
+        OptimizeProgressFn, PhaseOutcome, ResolvedStorage, StorageUrl, Table as PondTable,
+        TableSizes, VECTOR_INDEX_ACTIVATION_ROWS, default_cleanup_older_than,
     },
     transport::{self, AppState},
     wire::{
@@ -68,9 +69,16 @@ pub enum CliSortBy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum OptimizeStage {
+enum OptimizeSkipStage {
     Embed,
     Index,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum OptimizeOnlyStage {
+    Embed,
+    Index,
+    Cleanup,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -239,7 +247,7 @@ Commands:
 
   Data flow
     sync         Make pond current: import, embed, index
-    optimize     Embed the backlog, then fold the indexes
+    optimize     Maintain indexes and reclaim superseded storage
     copy         Copy data between stores, archives, JSONL
 
   Query
@@ -766,27 +774,29 @@ Homebrew and nix packages ship these pre-installed.")]
     /// lockstep with the binary (no separate copy to drift).
     #[command(display_order = 18)]
     Skill,
-    /// Keep the lake queryable: embed the backlog, then fold the search indexes.
+    /// Keep the lake queryable and reclaim superseded storage.
     ///
     /// The maintenance verb. `embed` fills vectors for every message with a null
     /// `vector` (idempotent: a re-run resumes exactly where it stopped); `index`
     /// folds trailing fragments into the text + semantic indexes and runs the
-    /// `[maintenance]` compaction / version-cleanup pass. `pond sync` embeds
-    /// inline and folds by default; this is the on-demand maintenance run and
-    /// the model-swap re-embed (`--force-embed`).
+    /// `[maintenance]` compaction / version-cleanup pass. `cleanup` reclaims
+    /// eligible superseded files without compaction, for low-disk recovery.
+    /// `pond sync` embeds inline and folds by default; this is the on-demand
+    /// maintenance run and the model-swap re-embed (`--force-embed`).
     #[command(after_long_help = "Examples:
   pond optimize                    embed any backlog, then fold indexes
   pond optimize --only index       fold indexes only
   pond optimize --only embed       embed only
+  pond optimize --only cleanup     reclaim eligible files without compaction
   pond optimize --force-embed      re-embed stale rows after a model change")]
     #[command(display_order = 8)]
     Optimize {
-        /// Run exactly one stage: embed or index.
+        /// Run exactly one stage: embed, index, or cleanup.
         #[arg(long, value_enum)]
-        only: Option<OptimizeStage>,
+        only: Option<OptimizeOnlyStage>,
         /// Skip a stage. Can be passed multiple times.
         #[arg(long, value_enum)]
-        skip: Vec<OptimizeStage>,
+        skip: Vec<OptimizeSkipStage>,
         /// Re-embed rows whose stored `embedding_model` does not match the
         /// configured model (a model swap), dropping the IVF_SQ first. Without
         /// this, such rows abort the run with a typed error so a swap is never
@@ -1267,24 +1277,39 @@ async fn main() -> anyhow::Result<()> {
                 let result = store.rebuild_indices(None, Some(progress)).await;
                 bar.finish_and_clear();
                 result.context("rebuild_indices failed")?;
-                store
+                let bytes_removed = store
                     .cleanup_old_versions(policy.cleanup_older_than)
                     .await
                     .context("cleanup after rebuild failed")?;
-                output("optimize: indexes rebuilt, old segments reclaimed")?;
+                output(&format!(
+                    "optimize: indexes rebuilt, {} reclaimed",
+                    format_bytes(bytes_removed),
+                ))?;
             } else {
                 let stages = OptimizeStages::resolve(only, &skip)?;
                 let policy = configured_maintenance_policy(&loaded, None)?;
-                let outcome = if stages.embed && stages.index {
+                if stages.cleanup {
+                    let started = std::time::Instant::now();
+                    let bytes_removed = store
+                        .cleanup_old_versions(policy.cleanup_older_than)
+                        .await
+                        .context("cleanup failed")?;
+                    output(&stage_line(
+                        started.elapsed(),
+                        "cleanup",
+                        &format!("{} reclaimed", format_bytes(bytes_removed)),
+                    ))?;
+                } else if stages.embed && stages.index {
                     // Full optimize: the same finalize seam sync and copy use.
                     let started = std::time::Instant::now();
-                    let outcome = finalize_indexes(&store, &policy, force_embed).await?;
+                    finalize_indexes(&store, &policy, force_embed)
+                        .await?
+                        .into_result()?;
                     output(&stage_line(
                         started.elapsed(),
                         "indexes",
                         "embed + fold complete",
                     ))?;
-                    Some(outcome)
                 } else {
                     if stages.embed {
                         let started = std::time::Instant::now();
@@ -1293,19 +1318,15 @@ async fn main() -> anyhow::Result<()> {
                     }
                     if stages.index {
                         let started = std::time::Instant::now();
-                        let outcome = run_update_indexes_stage(&store, &policy).await?;
+                        run_update_indexes_stage(&store, &policy)
+                            .await?
+                            .into_result()?;
                         output(&stage_line(
                             started.elapsed(),
                             "fold",
                             "indexes folded + compacted",
                         ))?;
-                        Some(outcome)
-                    } else {
-                        None
                     }
-                };
-                if outcome.is_some_and(|outcome| outcome.any_indices_failed()) {
-                    std::process::exit(1);
                 }
             }
             output(&format!(
@@ -2215,11 +2236,17 @@ async fn run_store_to_store_copy(
     // carried vectors, or fills the backlog when it did not (copy never embeds
     // itself - it copies the `vector` column verbatim, so an unembedded source
     // arrives unembedded and this pass is the catch-up).
-    finalize_indexes(&to_store, &policy, false).await?;
+    let maintenance = finalize_indexes(&to_store, &policy, false)
+        .await
+        .and_then(OptimizeOutcome::into_result);
     output(&stage_line(
         indexes_started.elapsed(),
         "indexes",
-        "text + semantic rebuilt on destination",
+        if maintenance.is_ok() {
+            "text + semantic rebuilt on destination"
+        } else {
+            "FAILED - verifying copied rows before returning the error"
+        },
     ))?;
 
     // `pond copy` always closes with the id-set + duplicate proof. On success
@@ -2243,6 +2270,12 @@ async fn run_store_to_store_copy(
         render_storage_verify(&verify, &from_resolved.display(), &to_resolved.display())?;
         std::process::exit(6);
     }
+    maintenance.with_context(|| {
+        format!(
+            "destination rows verified, but index maintenance failed. Run `pond optimize --only index --storage-path {}`",
+            to_resolved.display(),
+        )
+    })?;
 
     output(&format!(
         "{} copy complete in {}",
@@ -2326,7 +2359,9 @@ async fn copy_archive_to_store(path: &Path, to: StorageUrl, loaded: &Config) -> 
     // data columns, so finalize's embed pass no-ops (or fills the backlog if the
     // archive was made from an unembedded store).
     let indexes_started = std::time::Instant::now();
-    finalize_indexes(&store, &policy, false).await?;
+    finalize_indexes(&store, &policy, false)
+        .await?
+        .into_result()?;
     output(&stage_line(
         indexes_started.elapsed(),
         "indexes",
@@ -3208,31 +3243,40 @@ fn table_breakdown(verify: &StorageVerify, count: impl Fn(&TableVerify) -> usize
 struct OptimizeStages {
     embed: bool,
     index: bool,
+    cleanup: bool,
 }
 
 impl OptimizeStages {
-    fn resolve(only: Option<OptimizeStage>, skip: &[OptimizeStage]) -> anyhow::Result<Self> {
+    fn resolve(
+        only: Option<OptimizeOnlyStage>,
+        skip: &[OptimizeSkipStage],
+    ) -> anyhow::Result<Self> {
         let mut stages = match only {
-            Some(OptimizeStage::Embed) => Self {
+            Some(OptimizeOnlyStage::Embed) => Self {
                 embed: true,
                 ..Self::default()
             },
-            Some(OptimizeStage::Index) => Self {
+            Some(OptimizeOnlyStage::Index) => Self {
                 index: true,
+                ..Self::default()
+            },
+            Some(OptimizeOnlyStage::Cleanup) => Self {
+                cleanup: true,
                 ..Self::default()
             },
             None => Self {
                 embed: true,
                 index: true,
+                cleanup: false,
             },
         };
         for stage in skip {
             match stage {
-                OptimizeStage::Embed => stages.embed = false,
-                OptimizeStage::Index => stages.index = false,
+                OptimizeSkipStage::Embed => stages.embed = false,
+                OptimizeSkipStage::Index => stages.index = false,
             }
         }
-        if !(stages.embed || stages.index) {
+        if !(stages.embed || stages.index || stages.cleanup) {
             bail!("no optimize stages selected");
         }
         Ok(stages)
@@ -3503,15 +3547,28 @@ async fn in_serve_sync_once(
     let flush_hud = Arc::new(FlushHud::default());
     let mut report = SyncReport::default();
     let started = std::time::Instant::now();
-    let outcome = run_sync_pipeline(
-        store,
-        config,
-        config_file,
-        &invocation,
-        SyncSink::Serve,
-        &mut report,
-        &flush_hud,
-    )
+    let outcome = async {
+        let policy = configured_maintenance_policy(config, None)?;
+        run_prewrite_cleanup(
+            store,
+            storage.is_local(),
+            &store_key,
+            &policy,
+            SyncSink::Serve,
+        )
+        .await?;
+        run_sync_pipeline(
+            store,
+            config,
+            config_file,
+            &invocation,
+            &policy,
+            SyncSink::Serve,
+            &mut report,
+            &flush_hud,
+        )
+        .await
+    }
     .await;
     let duration = started.elapsed();
     syncstate::write_last_sync(
@@ -3541,8 +3598,8 @@ async fn in_serve_sync_once(
     outcome
 }
 
-/// Everything after the lock, so any failure - unreachable store, model load,
-/// import, fold - lands in the caller's last-sync record.
+/// Everything after the lock, so any failure - unreachable store, cleanup,
+/// model load, import, or fold - lands in the caller's last-sync record.
 async fn run_sync_stages(
     loaded: &Config,
     config_file: &Path,
@@ -3552,7 +3609,18 @@ async fn run_sync_stages(
     report: &mut SyncReport,
 ) -> anyhow::Result<()> {
     let open_started = std::time::Instant::now();
-    let (_, store) = open_store(storage_path, loaded, true, false).await?;
+    let (resolved, store) = open_store(storage_path, loaded, true, false).await?;
+    let local_store = resolved.is_local();
+    let store_key = pond::substrate::store_key(resolved.lance_url());
+    let policy = configured_maintenance_policy(loaded, None)?;
+    run_prewrite_cleanup(
+        &store,
+        local_store,
+        &store_key,
+        &policy,
+        SyncSink::Cli { json },
+    )
+    .await?;
     // sync ingests through `upsert_session_batch`, which embeds inline; it
     // has no query path, so this is its own resident embedder. The flush HUD
     // connects that inline embedding back to the live adapter bar.
@@ -3598,6 +3666,7 @@ async fn run_sync_stages(
         loaded,
         config_file,
         invocation,
+        &policy,
         SyncSink::Cli { json },
         report,
         &flush_hud,
@@ -3605,18 +3674,108 @@ async fn run_sync_stages(
     .await
 }
 
+fn cleanup_tables_due(
+    checkpoint: Option<LanceArchiveVersions>,
+    current: LanceArchiveVersions,
+    interval: u64,
+) -> Vec<PondTable> {
+    let due = |previous: u64, current: u64| {
+        checkpoint.is_none() || current < previous || current.saturating_sub(previous) >= interval
+    };
+    let previous = checkpoint.unwrap_or_default();
+    [
+        (PondTable::Sessions, previous.sessions, current.sessions),
+        (PondTable::Messages, previous.messages, current.messages),
+        (PondTable::Parts, previous.parts, current.parts),
+    ]
+    .into_iter()
+    .filter_map(|(table, previous, current)| due(previous, current).then_some(table))
+    .collect()
+}
+
+fn updated_cleanup_checkpoint(
+    checkpoint: Option<LanceArchiveVersions>,
+    current: LanceArchiveVersions,
+    cleaned: &[PondTable],
+) -> LanceArchiveVersions {
+    let mut updated = checkpoint.unwrap_or_default();
+    for table in cleaned {
+        match table {
+            PondTable::Sessions => updated.sessions = current.sessions,
+            PondTable::Messages => updated.messages = current.messages,
+            PondTable::Parts => updated.parts = current.parts,
+        }
+    }
+    updated
+}
+
+/// Reclaim eligible versions before sync can allocate new data. Local stores
+/// do this every run. Remote stores use a persisted per-table version
+/// checkpoint so the expensive manifest walk stays amortized without relying
+/// on an exact modulo that multi-commit syncs can skip.
+async fn run_prewrite_cleanup(
+    store: &Store,
+    local_store: bool,
+    store_key: &str,
+    policy: &MaintenancePolicy,
+    sink: SyncSink,
+) -> anyhow::Result<()> {
+    if !store.initialized().await? {
+        return Ok(());
+    }
+    let (tables, current, checkpoint) = if local_store {
+        (
+            vec![PondTable::Sessions, PondTable::Messages, PondTable::Parts],
+            None,
+            None,
+        )
+    } else {
+        let current = store.table_versions().await?;
+        let checkpoint = syncstate::read_cleanup_checkpoint(store_key);
+        let tables = cleanup_tables_due(
+            checkpoint,
+            current,
+            pond::substrate::DEFAULT_SYNC_CLEANUP_INTERVAL,
+        );
+        (tables, Some(current), checkpoint)
+    };
+    if tables.is_empty() {
+        return Ok(());
+    }
+
+    let started = std::time::Instant::now();
+    let bytes_removed = store
+        .cleanup_old_versions_for(&tables, policy.cleanup_older_than)
+        .await
+        .context("pre-write cleanup failed")?;
+    if let Some(current) = current {
+        let updated = updated_cleanup_checkpoint(checkpoint, current, &tables);
+        syncstate::write_cleanup_checkpoint(store_key, &updated);
+    }
+    if bytes_removed > 0 || !local_store {
+        emit_sync_stage(
+            sink,
+            started.elapsed(),
+            "cleanup",
+            &format!("{} reclaimed before writes", format_bytes(bytes_removed)),
+        )?;
+    }
+    Ok(())
+}
+
 /// The store-agnostic sync core, shared by the `pond sync` verb (which opens
 /// its own store + embedder) and `pond serve --with-sync` (which passes the
-/// server's already-open store so no second ~500 MB model cold-loads). Runs
-/// import -> openclaw deletion reconciliation -> gated optimize -> summary,
-/// routing progress + summary per `sink` (stdout HUD for the CLI, tracing for
-/// the in-serve loop). Every failure lands in the caller's last-sync record.
+/// server's already-open store so no second ~500 MB model cold-loads). The
+/// caller runs pre-write cleanup, then this core runs import -> reconciliation
+/// -> gated optimize -> summary, routing output per `sink`. Every failure lands
+/// in the caller's last-sync record.
 #[allow(clippy::too_many_arguments)]
 async fn run_sync_pipeline(
     store: &Store,
     loaded: &Config,
     config_file: &Path,
     invocation: &SyncInvocation,
+    policy: &MaintenancePolicy,
     sink: SyncSink,
     report: &mut SyncReport,
     flush_hud: &Arc<FlushHud>,
@@ -3660,11 +3819,8 @@ async fn run_sync_pipeline(
         report.reconciliation = Some(recon);
     }
 
-    // Optimize stages gated on `any_new_rows`: cleanup_old_versions
-    // walks the version log on every call (real work even when "caught
-    // up"), so an idempotent no-op sync should not pay it. Catch up an
-    // accumulated backlog with `pond optimize` (the verb that exists
-    // precisely for this) or the scheduled maintenance run.
+    // Index work is gated on new rows. Cleanup is not: the pre-write stage
+    // above must be able to recover space even when import has nothing to do.
     if any_new_rows {
         // Republish the freshness chain over the rows this run just committed
         // (a delta-extend of the new fragments only), so the cached rowmap
@@ -3682,23 +3838,23 @@ async fn run_sync_pipeline(
         // remote store), so sync skips it and keeps only the cheap
         // LIMIT-1 model-swap guard. A genuine pre-inline / wire-ingest
         // backlog is healed by `pond optimize` (which keeps the full
-        // embed pass). Cleanup is amortized: a 5-min cron sync shouldn't
-        // pay the per-table version-log walk (~9s on S3) every run, so it
-        // cleans once every DEFAULT_SYNC_CLEANUP_INTERVAL commits instead
-        // (`pond optimize` still cleans every run). The scalar-index fold
-        // is amortized the same way: Lance 7.0.0 rewrites the whole
+        // embed pass). Cleanup stays disabled in this inner pass because the
+        // pre-write stage owns its local/remote cadence. The scalar-index fold
+        // remains amortized: Lance 7.0.0 rewrites the whole
         // BTree/bitmap file per fold, so most syncs defer it and let the
         // unindexed tail accrue (see DEFAULT_SYNC_SCALAR_FOLD_ROWS). The
         // FTS + vector fold is batched too (DEFAULT_SYNC_INDEX_FOLD_ROWS):
         // each fold is an S3 round-trip storm, and the deferred tail stays
         // searchable because the retrievers flat-scan it.
         guard_embedding_model_unchanged(store).await?;
-        let policy = configured_maintenance_policy(loaded, None)?
-            .with_cleanup_interval(pond::substrate::DEFAULT_SYNC_CLEANUP_INTERVAL)
+        let policy = (*policy)
+            .with_cleanup_interval(0)
             .with_scalar_fold_row_threshold(pond::substrate::DEFAULT_SYNC_SCALAR_FOLD_ROWS)
             .with_index_fold_row_threshold(pond::substrate::DEFAULT_SYNC_INDEX_FOLD_ROWS);
         let indexes_started = std::time::Instant::now();
-        run_update_indexes_stage(store, &policy).await?;
+        run_update_indexes_stage(store, &policy)
+            .await?
+            .into_result()?;
         report.indexes_folded = true;
         emit_sync_stage(sink, indexes_started.elapsed(), "indexes", "fold complete")?;
     }
@@ -4365,9 +4521,8 @@ fn configured_maintenance_policy(
     Ok(MaintenancePolicy {
         compaction_fragment_cap,
         cleanup_older_than,
-        // Default: clean every run. The frequent `pond sync` path raises this
-        // via `with_cleanup_interval`; explicit `pond optimize` and one-shot
-        // `pond copy` keep it at 1 so maintenance/durability moves never skip.
+        // Default: clean every run. Sync's pre-write cleanup owns its separate
+        // local/checkpointed cadence and disables cleanup in the compact pass.
         cleanup_interval: 1,
         // Default: fold scalar indexes every run. `pond sync` raises this via
         // `with_scalar_fold_row_threshold`; optimize/copy keep 0 so a
@@ -6155,6 +6310,46 @@ mod tests {
         // The canonical clap derive self-check: catches conflicting flags,
         // broken groups, and missing value parsers at test time.
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn cleanup_is_a_standalone_optimize_recovery_stage() -> anyhow::Result<()> {
+        let stages = OptimizeStages::resolve(Some(OptimizeOnlyStage::Cleanup), &[])?;
+        assert!(stages.cleanup);
+        assert!(!stages.embed);
+        assert!(!stages.index);
+
+        let normal = OptimizeStages::resolve(None, &[])?;
+        assert!(!normal.cleanup);
+        assert!(normal.embed);
+        assert!(normal.index);
+        Ok(())
+    }
+
+    #[test]
+    fn remote_cleanup_checkpoint_catches_versions_that_skip_modulo_gate() {
+        let previous = LanceArchiveVersions {
+            sessions: 340,
+            messages: 340,
+            parts: 368,
+        };
+        let current = LanceArchiveVersions {
+            sessions: 347,
+            messages: 355,
+            parts: 446,
+        };
+        let due = cleanup_tables_due(Some(previous), current, 16);
+        assert_eq!(due, vec![PondTable::Parts]);
+        let updated = updated_cleanup_checkpoint(Some(previous), current, &due);
+        assert_eq!(updated.sessions, previous.sessions);
+        assert_eq!(updated.messages, previous.messages);
+        assert_eq!(updated.parts, current.parts);
+
+        let first_run = cleanup_tables_due(None, current, 16);
+        assert_eq!(
+            first_run,
+            vec![PondTable::Sessions, PondTable::Messages, PondTable::Parts],
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwapOption;
 use arrow_select::filter::filter_record_batch;
 use async_stream::try_stream;
@@ -3147,18 +3147,55 @@ impl Store {
         Ok(OptimizeOutcome { tables })
     }
 
-    /// Reclaim superseded data/index files across every indexed table (Lance
-    /// `cleanup_old_versions`), without compaction. `pond optimize --rebuild`
-    /// runs this after the rebuild so the index segments it just replaced are
-    /// dropped immediately. The retention floor still protects versions a live
-    /// reader may have pinned (spec.md#concurrency).
-    pub async fn cleanup_old_versions(&self, older_than: chrono::Duration) -> Result<()> {
-        for (table, _) in pond_index_intents().all() {
-            self.handle
-                .cleanup_table_versions(table, older_than)
-                .await?;
+    /// Current manifest version of each canonical table. These are cheap
+    /// current-handle reads, not a walk over historical manifests.
+    pub async fn table_versions(&self) -> Result<LanceArchiveVersions> {
+        let (sessions, messages, parts) = tokio::try_join!(
+            self.handle.dataset(Table::Sessions),
+            self.handle.dataset(Table::Messages),
+            self.handle.dataset(Table::Parts),
+        )?;
+        Ok(LanceArchiveVersions {
+            sessions: sessions.version_id(),
+            messages: messages.version_id(),
+            parts: parts.version_id(),
+        })
+    }
+
+    /// Reclaim superseded files across the selected tables without compaction.
+    /// Every table is attempted even after an error so one damaged table cannot
+    /// prevent another table's stale bytes from being reclaimed.
+    pub async fn cleanup_old_versions_for(
+        &self,
+        tables: &[Table],
+        older_than: chrono::Duration,
+    ) -> Result<u64> {
+        let mut bytes_removed = 0u64;
+        let mut failures = Vec::new();
+        for table in tables {
+            match self.handle.cleanup_table_versions(*table, older_than).await {
+                Ok(bytes) => bytes_removed = bytes_removed.saturating_add(bytes),
+                Err(error) => failures.push(format!("{}: {error:#}", table.as_str())),
+            }
         }
-        Ok(())
+        if !failures.is_empty() {
+            bail!(
+                "cleanup failed for {} table(s) after reclaiming {} bytes: {}",
+                failures.len(),
+                bytes_removed,
+                failures.join(" | "),
+            );
+        }
+        Ok(bytes_removed)
+    }
+
+    /// Reclaim superseded files across every canonical table.
+    pub async fn cleanup_old_versions(&self, older_than: chrono::Duration) -> Result<u64> {
+        self.cleanup_old_versions_for(
+            &[Table::Sessions, Table::Messages, Table::Parts],
+            older_than,
+        )
+        .await
     }
 
     pub async fn rebuild_indices(

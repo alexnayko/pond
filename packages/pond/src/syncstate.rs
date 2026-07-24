@@ -1,9 +1,9 @@
 //! Per-host sync coordination: the single-flight lock that keeps a manual
 //! `pond sync` and the scheduled one from running concurrently against the
-//! same store, and the last-sync record `pond status` reports. Local-process
-//! coordination only - cross-host writers stay pure OCC on the Lance store;
-//! nothing here ever touches store bytes. Bin-only module: both artifacts are
-//! CLI-surface state.
+//! same store, the last-sync record `pond status` reports, and the remote
+//! cleanup checkpoint. Local-process coordination only - cross-host writers
+//! stay pure OCC on the Lance store; nothing here ever touches store bytes.
+//! Bin-only module: these artifacts are CLI-surface state.
 
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use pond::sessions::LanceArchiveVersions;
 use serde::{Deserialize, Serialize};
 
 /// The resolved `XDG_STATE_HOME` root. Also the value scheduler
@@ -25,9 +26,9 @@ pub(crate) fn state_root() -> PathBuf {
 }
 
 /// `$XDG_STATE_HOME/pond` (default `~/.local/state/pond`): the scheduler log,
-/// the sync lock, and the last-sync record. State, not data or cache, per the
-/// XDG base-dir spec - operational state that survives cache wipes and never
-/// needs backup.
+/// sync lock, last-sync record, and cleanup checkpoint. State, not data or
+/// cache, per the XDG base-dir spec - operational state that survives cache
+/// wipes and never needs backup.
 pub(crate) fn pond_state_dir() -> PathBuf {
     state_root().join("pond")
 }
@@ -127,6 +128,10 @@ fn last_sync_path(dir: &Path, store_key: &str) -> PathBuf {
     dir.join(format!("last-sync-{store_key}.json"))
 }
 
+fn cleanup_checkpoint_path(dir: &Path, store_key: &str) -> PathBuf {
+    dir.join(format!("cleanup-{store_key}.json"))
+}
+
 /// Best-effort: a sync must never fail because its status breadcrumb could
 /// not be written, so errors degrade to a tracing warning.
 pub(crate) fn write_last_sync(store_key: &str, record: &LastSyncRecord) {
@@ -153,6 +158,38 @@ pub(crate) fn read_last_sync(store_key: &str) -> Option<LastSyncRecord> {
 
 fn read_last_sync_in(dir: &Path, store_key: &str) -> Option<LastSyncRecord> {
     let text = std::fs::read_to_string(last_sync_path(dir, store_key)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Persist the last manifest version successfully cleaned for each table.
+/// Best-effort state: a failed write only causes a later sync to clean again.
+pub(crate) fn write_cleanup_checkpoint(store_key: &str, checkpoint: &LanceArchiveVersions) {
+    if let Err(error) = write_cleanup_checkpoint_in(&pond_state_dir(), store_key, checkpoint) {
+        tracing::warn!(%error, "failed to write cleanup checkpoint");
+    }
+}
+
+fn write_cleanup_checkpoint_in(
+    dir: &Path,
+    store_key: &str,
+    checkpoint: &LanceArchiveVersions,
+) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    let path = cleanup_checkpoint_path(dir, store_key);
+    let bytes = serde_json::to_vec_pretty(checkpoint).context("serialize cleanup checkpoint")?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &bytes).with_context(|| format!("failed to write {}", tmp.display()))?;
+    std::fs::rename(&tmp, &path)
+        .with_context(|| format!("failed to install {}", path.display()))?;
+    Ok(())
+}
+
+pub(crate) fn read_cleanup_checkpoint(store_key: &str) -> Option<LanceArchiveVersions> {
+    read_cleanup_checkpoint_in(&pond_state_dir(), store_key)
+}
+
+fn read_cleanup_checkpoint_in(dir: &Path, store_key: &str) -> Option<LanceArchiveVersions> {
+    let text = std::fs::read_to_string(cleanup_checkpoint_path(dir, store_key)).ok()?;
     serde_json::from_str(&text).ok()
 }
 
@@ -205,5 +242,25 @@ mod tests {
         assert_eq!(read.sessions_inserted, 3);
         assert_eq!(read.outcome, SyncOutcome::Error);
         assert_eq!(read.error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn cleanup_checkpoint_round_trips_separately_from_last_sync() {
+        let dir = tempfile::TempDir::new().unwrap();
+        assert!(read_cleanup_checkpoint_in(dir.path(), "k").is_none());
+        let checkpoint = LanceArchiveVersions {
+            sessions: 17,
+            messages: 34,
+            parts: 446,
+        };
+        write_cleanup_checkpoint_in(dir.path(), "k", &checkpoint).unwrap();
+        assert_eq!(
+            read_cleanup_checkpoint_in(dir.path(), "k"),
+            Some(checkpoint),
+        );
+        assert!(
+            read_last_sync_in(dir.path(), "k").is_none(),
+            "maintenance progress must survive independently of sync status",
+        );
     }
 }
