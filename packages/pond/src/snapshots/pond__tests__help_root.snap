@@ -18,7 +18,7 @@ Commands:
 
   Data flow
     sync         Make pond current: import, embed, index
-    optimize     Embed the backlog, then fold the indexes
+    optimize     Maintain indexes and reclaim superseded storage
     copy         Copy data between stores, archives, JSONL
 
   Query

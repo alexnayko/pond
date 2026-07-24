@@ -68,9 +68,16 @@ pub enum CliSortBy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum OptimizeStage {
+enum OptimizeSkipStage {
     Embed,
     Index,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum OptimizeOnlyStage {
+    Embed,
+    Index,
+    Cleanup,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -239,7 +246,7 @@ Commands:
 
   Data flow
     sync         Make pond current: import, embed, index
-    optimize     Embed the backlog, then fold the indexes
+    optimize     Maintain indexes and reclaim superseded storage
     copy         Copy data between stores, archives, JSONL
 
   Query
@@ -766,27 +773,29 @@ Homebrew and nix packages ship these pre-installed.")]
     /// lockstep with the binary (no separate copy to drift).
     #[command(display_order = 18)]
     Skill,
-    /// Keep the lake queryable: embed the backlog, then fold the search indexes.
+    /// Keep the lake queryable and reclaim superseded storage.
     ///
     /// The maintenance verb. `embed` fills vectors for every message with a null
     /// `vector` (idempotent: a re-run resumes exactly where it stopped); `index`
     /// folds trailing fragments into the text + semantic indexes and runs the
-    /// `[maintenance]` compaction / version-cleanup pass. `pond sync` embeds
-    /// inline and folds by default; this is the on-demand maintenance run and
-    /// the model-swap re-embed (`--force-embed`).
+    /// `[maintenance]` compaction / version-cleanup pass. `cleanup` reclaims
+    /// eligible superseded files without compaction, for low-disk recovery.
+    /// `pond sync` embeds inline and folds by default; this is the on-demand
+    /// maintenance run and the model-swap re-embed (`--force-embed`).
     #[command(after_long_help = "Examples:
   pond optimize                    embed any backlog, then fold indexes
   pond optimize --only index       fold indexes only
   pond optimize --only embed       embed only
+  pond optimize --only cleanup     reclaim eligible files without compaction
   pond optimize --force-embed      re-embed stale rows after a model change")]
     #[command(display_order = 8)]
     Optimize {
-        /// Run exactly one stage: embed or index.
+        /// Run exactly one stage: embed, index, or cleanup.
         #[arg(long, value_enum)]
-        only: Option<OptimizeStage>,
+        only: Option<OptimizeOnlyStage>,
         /// Skip a stage. Can be passed multiple times.
         #[arg(long, value_enum)]
-        skip: Vec<OptimizeStage>,
+        skip: Vec<OptimizeSkipStage>,
         /// Re-embed rows whose stored `embedding_model` does not match the
         /// configured model (a model swap), dropping the IVF_SQ first. Without
         /// this, such rows abort the run with a typed error so a swap is never
@@ -1275,16 +1284,26 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 let stages = OptimizeStages::resolve(only, &skip)?;
                 let policy = configured_maintenance_policy(&loaded, None)?;
-                let outcome = if stages.embed && stages.index {
+                if stages.cleanup {
+                    let started = std::time::Instant::now();
+                    store
+                        .cleanup_old_versions(policy.cleanup_older_than)
+                        .await
+                        .context("cleanup failed")?;
+                    output(&stage_line(
+                        started.elapsed(),
+                        "cleanup",
+                        "old-version cleanup complete",
+                    ))?;
+                } else if stages.embed && stages.index {
                     // Full optimize: the same finalize seam sync and copy use.
                     let started = std::time::Instant::now();
-                    let outcome = finalize_indexes(&store, &policy, force_embed).await?;
+                    finalize_indexes(&store, &policy, force_embed).await?;
                     output(&stage_line(
                         started.elapsed(),
                         "indexes",
                         "embed + fold complete",
                     ))?;
-                    Some(outcome)
                 } else {
                     if stages.embed {
                         let started = std::time::Instant::now();
@@ -1293,19 +1312,13 @@ async fn main() -> anyhow::Result<()> {
                     }
                     if stages.index {
                         let started = std::time::Instant::now();
-                        let outcome = run_update_indexes_stage(&store, &policy).await?;
+                        run_update_indexes_stage(&store, &policy).await?;
                         output(&stage_line(
                             started.elapsed(),
                             "fold",
                             "indexes folded + compacted",
                         ))?;
-                        Some(outcome)
-                    } else {
-                        None
                     }
-                };
-                if outcome.is_some_and(|outcome| outcome.any_indices_failed()) {
-                    std::process::exit(1);
                 }
             }
             output(&format!(
@@ -3208,31 +3221,40 @@ fn table_breakdown(verify: &StorageVerify, count: impl Fn(&TableVerify) -> usize
 struct OptimizeStages {
     embed: bool,
     index: bool,
+    cleanup: bool,
 }
 
 impl OptimizeStages {
-    fn resolve(only: Option<OptimizeStage>, skip: &[OptimizeStage]) -> anyhow::Result<Self> {
+    fn resolve(
+        only: Option<OptimizeOnlyStage>,
+        skip: &[OptimizeSkipStage],
+    ) -> anyhow::Result<Self> {
         let mut stages = match only {
-            Some(OptimizeStage::Embed) => Self {
+            Some(OptimizeOnlyStage::Embed) => Self {
                 embed: true,
                 ..Self::default()
             },
-            Some(OptimizeStage::Index) => Self {
+            Some(OptimizeOnlyStage::Index) => Self {
                 index: true,
+                ..Self::default()
+            },
+            Some(OptimizeOnlyStage::Cleanup) => Self {
+                cleanup: true,
                 ..Self::default()
             },
             None => Self {
                 embed: true,
                 index: true,
+                cleanup: false,
             },
         };
         for stage in skip {
             match stage {
-                OptimizeStage::Embed => stages.embed = false,
-                OptimizeStage::Index => stages.index = false,
+                OptimizeSkipStage::Embed => stages.embed = false,
+                OptimizeSkipStage::Index => stages.index = false,
             }
         }
-        if !(stages.embed || stages.index) {
+        if !(stages.embed || stages.index || stages.cleanup) {
             bail!("no optimize stages selected");
         }
         Ok(stages)
@@ -4391,7 +4413,7 @@ async fn run_update_indexes_stage(
     // `indexes  text + semantic ready` line is the single source of truth
     // for index health. Hints below still fire on real conflicts / failures.
     render_optimize_hints(&outcome)?;
-    Ok(outcome)
+    outcome.into_result()
 }
 
 /// The shared index-finalize stage for a full `pond optimize`, `pond sync`, and
@@ -6155,6 +6177,20 @@ mod tests {
         // The canonical clap derive self-check: catches conflicting flags,
         // broken groups, and missing value parsers at test time.
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn cleanup_is_a_standalone_optimize_recovery_stage() -> anyhow::Result<()> {
+        let stages = OptimizeStages::resolve(Some(OptimizeOnlyStage::Cleanup), &[])?;
+        assert!(stages.cleanup);
+        assert!(!stages.embed);
+        assert!(!stages.index);
+
+        let normal = OptimizeStages::resolve(None, &[])?;
+        assert!(normal.embed);
+        assert!(normal.index);
+        assert!(!normal.cleanup);
+        Ok(())
     }
 
     #[test]

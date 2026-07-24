@@ -2,17 +2,17 @@
 source: src/main.rs
 expression: sub.render_long_help().to_string()
 ---
-Keep the lake queryable: embed the backlog, then fold the search indexes.
+Keep the lake queryable and reclaim superseded storage.
 
-The maintenance verb. `embed` fills vectors for every message with a null `vector` (idempotent: a re-run resumes exactly where it stopped); `index` folds trailing fragments into the text + semantic indexes and runs the `[maintenance]` compaction / version-cleanup pass. `pond sync` embeds inline and folds by default; this is the on-demand maintenance run and the model-swap re-embed (`--force-embed`).
+The maintenance verb. `embed` fills vectors for every message with a null `vector` (idempotent: a re-run resumes exactly where it stopped); `index` folds trailing fragments into the text + semantic indexes and runs the `[maintenance]` compaction / version-cleanup pass. `cleanup` reclaims eligible superseded files without compaction, for low-disk recovery. `pond sync` embeds inline and folds by default; this is the on-demand maintenance run and the model-swap re-embed (`--force-embed`).
 
 Usage: pond optimize [OPTIONS]
 
 Options:
       --only <ONLY>
-          Run exactly one stage: embed or index
+          Run exactly one stage: embed, index, or cleanup
           
-          [possible values: embed, index]
+          [possible values: embed, index, cleanup]
 
       --skip <SKIP>
           Skip a stage. Can be passed multiple times
@@ -54,4 +54,5 @@ Examples:
   pond optimize                    embed any backlog, then fold indexes
   pond optimize --only index       fold indexes only
   pond optimize --only embed       embed only
+  pond optimize --only cleanup     reclaim eligible files without compaction
   pond optimize --force-embed      re-embed stale rows after a model change

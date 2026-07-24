@@ -843,7 +843,6 @@ pub const DEFAULT_COMPACTION_FRAGMENT_CAP: usize = 64;
 /// re-rewrites wholesale to absorb tiny appends (~190 GiB/day of churn).
 pub const TARGET_FRAGMENT_BYTES: u64 = 256 * 1024 * 1024;
 
-const MIN_TARGET_ROWS_PER_FRAGMENT: u64 = 50_000;
 /// Ceiling = Lance's own default.
 const MAX_TARGET_ROWS_PER_FRAGMENT: u64 = 1024 * 1024;
 
@@ -1012,7 +1011,9 @@ fn fragment_stat(fragment: &lance::table::format::Fragment) -> FragmentStat {
 /// change (measured ~100-120s/sync on the remote store, 30->30 fragments).
 /// Halving leaves 2x headroom so a byte-capped fragment lands comfortably above
 /// the target and FREEZES, making compaction productive (merge small -> freeze
-/// -> stop) instead of perpetual churn.
+/// -> stop) instead of perpetual churn. There is deliberately no row-count
+/// floor: for large rows, even 50k rows can exceed the byte cap and make the
+/// target impossible to reach.
 fn derived_target_rows(stats: &[FragmentStat]) -> usize {
     let (mut bytes, mut rows) = (0u64, 0u64);
     for stat in stats {
@@ -1027,8 +1028,7 @@ fn derived_target_rows(stats: &[FragmentStat]) -> usize {
         return MAX_TARGET_ROWS_PER_FRAGMENT as usize;
     }
     let avg_row_bytes = (bytes / rows).max(1);
-    (TARGET_FRAGMENT_BYTES / 2 / avg_row_bytes)
-        .clamp(MIN_TARGET_ROWS_PER_FRAGMENT, MAX_TARGET_ROWS_PER_FRAGMENT) as usize
+    (TARGET_FRAGMENT_BYTES / 2 / avg_row_bytes).clamp(1, MAX_TARGET_ROWS_PER_FRAGMENT) as usize
 }
 
 /// Amplification veto: skip tasks that mostly rewrite one big fragment to
@@ -2931,9 +2931,9 @@ impl Handle {
         base.mul_f64(factor).min(self.retry.max_backoff)
     }
 }
-/// Compaction phase: plan + amplification veto + execute + `cleanup_old_versions`,
-/// one retry block, separate from the indices phase so a lost Rewrite race
-/// does not abort index work.
+/// Compaction phase: due `cleanup_old_versions`, then plan + amplification veto
+/// + execute, one retry block, separate from the indices phase so a lost
+/// Rewrite race does not abort index work.
 ///
 /// Vetoes Lance-planned tasks instead of pre-gating on pond fragment math:
 /// Lance bins split at index-coverage boundaries, so pond predictions diverge
@@ -2957,6 +2957,53 @@ async fn optimize_table_compact(
     progress: Option<&OptimizeProgressFn>,
     policy: &MaintenancePolicy,
 ) -> Result<()> {
+    // Safe GC only. delete_unverified=false keeps Lance's 7-day in-progress
+    // guard, so this never races a concurrent writer (spec.md#concurrency); GC
+    // runs outside OCC, so the guard is what makes it safe on any backend.
+    //
+    // Run a due cleanup before planning or allocating compaction output. If a
+    // store is already low on space, putting cleanup after compaction creates a
+    // deadlock: compaction fails with ENOSPC, so the cleanup that would reclaim
+    // its superseded inputs is never reached.
+    //
+    // Gated: the walk over the version log is round-trip-bound on object stores
+    // (~9s measured on the real corpus) and reclaims ~one version per run, so
+    // the frequent `pond sync` path amortizes it over `cleanup_interval`
+    // commits rather than paying it every sync (`pond optimize`/`pond copy`
+    // keep interval 1). Skipping only delays reclaiming old versions - the next
+    // due cleanup sweeps the accumulated backlog - so it is always safe.
+    if cleanup_due(dataset.version_id(), policy.cleanup_interval) {
+        emit(
+            progress,
+            OptimizeEvent::PhaseStart {
+                table,
+                phase: OptimizePhase::Cleanup,
+                detail: None,
+            },
+        );
+        let started = Instant::now();
+        // Lance v7 `cleanup_old_versions` removes orphan files inside
+        // `_indices/<uuid>/` but does NOT remove the parent dir, so failed/no-op
+        // index merges accumulate empty UUID dirs forever (one inode each).
+        // Harmless beyond inode pressure; tracked upstream. No pond-side FS sweep
+        // here (spec.md#concurrency: Lance-native maintenance only); the sole
+        // sanctioned direct-FS touches are the durability fsyncs inside Lance's
+        // wrapper seam (spec.md#local-store-durability) and heal's quarantine
+        // renames on an already-failed open (spec.md#local-store-self-heal).
+        dataset
+            .cleanup_old_versions(policy.cleanup_older_than, Some(false), Some(false))
+            .await
+            .context("cleanup_old_versions failed during index optimize")?;
+        emit(
+            progress,
+            OptimizeEvent::PhaseDone {
+                table,
+                phase: OptimizePhase::Cleanup,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            },
+        );
+    }
+
     let stats: Vec<FragmentStat> = dataset
         .get_fragments()
         .iter()
@@ -3026,48 +3073,6 @@ async fn optimize_table_compact(
             OptimizeEvent::PhaseDone {
                 table,
                 phase: OptimizePhase::Compact,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-            },
-        );
-    }
-
-    // Safe GC only. delete_unverified=false keeps Lance's 7-day in-progress
-    // guard, so this never races a concurrent writer (spec.md#concurrency); GC
-    // runs outside OCC, so the guard is what makes it safe on any backend.
-    //
-    // Gated: the walk over the version log is round-trip-bound on object stores
-    // (~9s measured on the real corpus) and reclaims ~one version per run, so
-    // the frequent `pond sync` path amortizes it over `cleanup_interval`
-    // commits rather than paying it every sync (`pond optimize`/`pond copy`
-    // keep interval 1). Skipping only delays reclaiming old versions - the next
-    // due cleanup sweeps the accumulated backlog - so it is always safe.
-    if cleanup_due(dataset.version_id(), policy.cleanup_interval) {
-        emit(
-            progress,
-            OptimizeEvent::PhaseStart {
-                table,
-                phase: OptimizePhase::Cleanup,
-                detail: None,
-            },
-        );
-        let started = Instant::now();
-        // Lance v7 `cleanup_old_versions` removes orphan files inside
-        // `_indices/<uuid>/` but does NOT remove the parent dir, so failed/no-op
-        // index merges accumulate empty UUID dirs forever (one inode each).
-        // Harmless beyond inode pressure; tracked upstream. No pond-side FS sweep
-        // here (spec.md#concurrency: Lance-native maintenance only); the sole
-        // sanctioned direct-FS touches are the durability fsyncs inside Lance's
-        // wrapper seam (spec.md#local-store-durability) and heal's quarantine
-        // renames on an already-failed open (spec.md#local-store-self-heal).
-        dataset
-            .cleanup_old_versions(policy.cleanup_older_than, Some(false), Some(false))
-            .await
-            .context("cleanup_old_versions failed during index optimize")?;
-        emit(
-            progress,
-            OptimizeEvent::PhaseDone {
-                table,
-                phase: OptimizePhase::Cleanup,
                 elapsed_ms: started.elapsed().as_millis() as u64,
             },
         );
@@ -5312,7 +5317,7 @@ mod tests {
     }
 
     #[test]
-    fn derived_target_rows_tracks_row_size_and_clamps() {
+    fn derived_target_rows_tracks_row_size_and_byte_cap() {
         // ~1.3 KiB rows -> ~100k-row target (half the byte budget, for freeze
         // headroom over the 256 MiB output cap).
         let parts_like = [FragmentStat {
@@ -5342,15 +5347,30 @@ mod tests {
             derived_target_rows(&tiny),
             MAX_TARGET_ROWS_PER_FRAGMENT as usize
         );
-        let huge = [FragmentStat {
-            bytes: Some(1_000_000_000),
-            rows: 100,
+
+        // Regression from the incident corpus: ~9.8 KiB parts rows need a
+        // 13,727-row target. The former 50k floor exceeded the 256 MiB output
+        // cap, so no compacted fragment could freeze and every sync rewrote it.
+        let incident_parts = [FragmentStat {
+            bytes: Some(1_027_449_798),
+            rows: 105_087,
             deleted_rows: 0,
         }];
-        assert_eq!(
-            derived_target_rows(&huge),
-            MIN_TARGET_ROWS_PER_FRAGMENT as usize
+        let target = derived_target_rows(&incident_parts);
+        assert_eq!(target, 13_727);
+        let avg_row_bytes = incident_parts[0].bytes.unwrap() / incident_parts[0].rows;
+        assert!(
+            (target as u64 * 2 * avg_row_bytes) <= TARGET_FRAGMENT_BYTES,
+            "target must remain reachable beneath the output byte cap",
         );
+
+        // A single row larger than the half-cap still needs a usable target.
+        let huge = [FragmentStat {
+            bytes: Some(1_000_000_000),
+            rows: 1,
+            deleted_rows: 0,
+        }];
+        assert_eq!(derived_target_rows(&huge), 1);
     }
 
     #[test]

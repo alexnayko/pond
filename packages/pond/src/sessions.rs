@@ -6667,6 +6667,7 @@ mod tests {
     /// release, irrelevant to this regression's scope.
     #[tokio::test(flavor = "multi_thread")]
     async fn optimize_indices_compacts_parts_with_blob_column() -> anyhow::Result<()> {
+        use crate::substrate::{OptimizeEvent, OptimizeProgressFn, Table};
         use crate::wire::{FileData, PartKind, Provenance};
         let temp = TempDir::new()?;
         let store = Store::open_local(temp.path()).await?;
@@ -6726,10 +6727,36 @@ mod tests {
         ];
         store.upsert_parts(&batch_b).await?;
 
+        let phases = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let phases_for_progress = std::sync::Arc::clone(&phases);
+        let progress: OptimizeProgressFn = std::sync::Arc::new(move |event| {
+            if let OptimizeEvent::PhaseStart {
+                table: Table::Parts,
+                phase,
+                ..
+            } = event
+            {
+                phases_for_progress.lock().unwrap().push(phase.label());
+            }
+        });
         store
-            .optimize_indices(None, &MaintenancePolicy::always_compact())
+            .optimize_indices(Some(progress), &MaintenancePolicy::always_compact())
             .await?
             .into_result()?;
+
+        let phases = phases.lock().unwrap();
+        let cleanup = phases
+            .iter()
+            .position(|phase| *phase == "cleanup")
+            .expect("parts cleanup should run");
+        let compact = phases
+            .iter()
+            .position(|phase| *phase == "compact")
+            .expect("parts compaction should run");
+        assert!(
+            cleanup < compact,
+            "cleanup must run before compaction can allocate output: {phases:?}",
+        );
 
         Ok(())
     }

@@ -137,6 +137,7 @@ Run maintenance on demand (sync already embeds inline and folds indexes every ru
 ```sh
 pond optimize --only embed
 pond optimize --only index
+pond optimize --only cleanup   # reclaim eligible old files, no compaction
 ```
 
 ### Scheduled sync
